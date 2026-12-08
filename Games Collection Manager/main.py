@@ -113,7 +113,7 @@ FIXED_METADATA_BLOCK_STRIPPED = tuple(line.strip() for line in FIXED_METADATA_BL
 
 # Regex Constants:
 GAME_LINE_REGEX = re.compile(r"^-\s+(.+?)\s+(\d{4})\.\s*((?:✅|❓|📀|🧹|📦)(?:\s+(?:✅|❓|📀|🧹|📦))*)?$")  # Pattern matching a valid normalized game line with optional multi-icon suffix
-YEAR_EXTRACT_REGEX = re.compile(r"(\d{4})")  # Pattern extracting a 4-digit year from raw text
+YEAR_EXTRACT_REGEX = re.compile(r"(?<!\S)([0-9]{4})\Z")  # Match only the final standalone 4-digit release year
 
 # Functions Definitions:
 
@@ -459,18 +459,18 @@ def normalize_game_line(raw_line: str, filepath: str, console_name: str) -> str:
             body = body[: trailing_icons_match.start()].rstrip()  # Remove icon sequence from the body text
             icons = [character for character in icon_suffix if character in VALID_ICONS]  # Preserve icon order exactly as written
 
-        if body.endswith("."):  # Strip trailing period to isolate name+year region
-            body = body[:-1].strip()  # Remove period and trim
+        if body.endswith("."):  # Strip trailing periods to isolate name+year region
+            body = body.rstrip(".").rstrip()  # Remove trailing periods and trim
 
-        year_match = YEAR_EXTRACT_REGEX.search(body)  # Search for a 4-digit year in the remaining body
+        year_match = YEAR_EXTRACT_REGEX.search(body)  # Match the final standalone 4-digit release year
 
         if not year_match:  # Reject lines with no detectable year
-            print(f"{BackgroundColors.YELLOW}Warning: Missing year in game entry — skipping. File: {BackgroundColors.CYAN}{filepath}{BackgroundColors.YELLOW}, Console: {BackgroundColors.CYAN}{console_name}{BackgroundColors.YELLOW}, Line: {BackgroundColors.CYAN}{raw_line.strip()}{Style.RESET_ALL}")  # Log warning with context
+            print(f"{BackgroundColors.YELLOW}Warning: Missing or invalid trailing year in game entry — skipping. File: {BackgroundColors.CYAN}{filepath}{BackgroundColors.YELLOW}, Console: {BackgroundColors.CYAN}{console_name}{BackgroundColors.YELLOW}, Line: {BackgroundColors.CYAN}{raw_line.strip()}{Style.RESET_ALL}")  # Log warning with context
             return ""  # Return empty to signal skip
 
         year = year_match.group(1)  # Extract the matched 4-digit year string
 
-        year_start = body.rfind(year)  # Locate year position within body for name extraction
+        year_start = year_match.start(1)  # Use the exact position of the trailing release year
         game_name = body[:year_start].strip()  # Extract game name as everything before the year
 
         if not game_name:  # Reject lines where no game name could be extracted
