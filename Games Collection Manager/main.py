@@ -706,7 +706,7 @@ def format_txt_output(sections: list) -> str:
         output_lines.append(f"- Owned - DVD Box Cleaning - {ICON_NEEDS_CLEANING}: {total_needs_cleaning_icon}{cleaning_breakdown}.")
         output_lines.append(f"- Owned - DVD Box Cover - {ICON_DAMAGED}: {total_damaged_icon}{damaged_breakdown}.")
         output_lines.append(f"- Owned - Box Damaged - {ICON_BOX_DAMAGED}: {total_box_damaged_icon}{box_damaged_breakdown}.")
-        output_lines.append(f"- Unsure is Owned - {ICON_MAYBE}: {total_unsure_icon}{unsure_breakdown}.")
+        output_lines.append(f"- Unsure if Owned - {ICON_MAYBE}: {total_unsure_icon}{unsure_breakdown}.")
 
         output_lines.append("")
         output_lines.extend(FIXED_METADATA_BLOCK)  # Append fixed non-console metadata block in deterministic order
