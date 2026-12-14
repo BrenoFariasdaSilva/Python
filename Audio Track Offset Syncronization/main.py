@@ -5,16 +5,16 @@ Audio Track Offset Syncronization
 Author      : Breno Farias da Silva
 Created     : 2026-07-11
 Description :
-    Extract configured audio tracks from two media sources, estimate their temporal
+    Use selected video tracks or direct audio files from two sources, estimate their temporal
     offset through waveform cross-correlation, and create a synchronized MP3 copy.
-    Subtitle streams from both sources are extracted concurrently while the audio
+    Subtitle streams from video sources are extracted concurrently while the audio
     workflow runs, with codec-aware output formats and isolated temporary files.
 
     Key features include:
-        - Direct MKV or MP4 paths, or directories containing exactly one supported media file.
+        - Direct MKV, MP4, or audio paths; video directories contain exactly one video.
         - Zero-based audio-track selection validated through FFprobe.
-        - Parallel audio and subtitle extraction through ThreadPoolExecutor.
-        - FFT-based offset estimation through librosa, NumPy, and SciPy.
+        - Parallel extraction of video audio tracks and subtitles when needed.
+        - FFT-based offset estimation through FFmpeg, NumPy, and SciPy.
         - Codec-aware subtitle extraction to SRT, SUP, or Matroska subtitle files.
         - Atomic replacement of generated media outputs after validation.
         - Synchronized MP3 copies in the target and reference media directories.
@@ -26,21 +26,20 @@ Usage:
     3. Run the script with: python main.py
 
 Outputs:
-    - original.mp3 beside the reference media file.
-    - to_syncronize.mp3 beside the target media file.
+    - original.mp3 beside the reference video when extraction is needed.
+    - to_syncronize.mp3 beside the target video when extraction is needed.
     - syncronized.mp3 beside both configured media files when directories differ.
     - Extracted subtitle files beside their source media files.
 
 Dependencies:
     - Python >= 3.10
     - FFmpeg and FFprobe
-    - librosa
     - NumPy
     - SciPy
 
 Assumptions & Notes:
     - Audio indexes are zero-based among audio streams, not global stream indexes.
-    - Offset analysis uses the first ANALYSIS_DURATION_SECONDS seconds of each MP3.
+    - Offset analysis decodes the first ANALYSIS_DURATION_SECONDS seconds of each audio source.
     - Text subtitles are converted to SRT, PGS subtitles are copied to SUP, and
       other subtitle codecs are copied losslessly to Matroska subtitle files.
     - Existing output files are replaced only after a new temporary output passes
@@ -64,7 +63,6 @@ from numbers import Real  # Narrow numeric-like values before float coercion.
 from pathlib import Path  # Resolve and manipulate filesystem paths.
 from typing import Any, TypeAlias  # Define reusable static types.
 
-import librosa  # Decode and resample extracted audio for analysis.
 import numpy as np  # Normalize waveforms and locate the strongest correlation.
 from numpy.typing import NDArray  # Type NumPy audio arrays.
 from scipy.signal import correlate, correlation_lags  # Calculate full waveform cross-correlation.
@@ -99,24 +97,25 @@ RUN_FUNCTIONS: dict[str, bool] = {  # Configure optional execution behavior.
     "Play Sound": True,  # Enable completion sound registration after successful execution.
 }
 
-REFERENCE_FILE: dict[str, object] = {  # Configure the reference MKV source and audio index.
+REFERENCE_FILE: dict[str, object] = {  # Configure the reference video or audio source and optional index.
     "path": Path(  # Preserve the configured reference media path.
-        r"D:\Sem Backup\Download\Torrent\Completed\Horrible Bosses 2011 Extended Ai Upscaled BluRay.60FPS\Horrible Bosses 2011 Extended Ai Upscaled BluRay.60FPS.mkv"  # Store the complete reference MKV path.
+        r"D:\Sem Backup\Download\Torrent\Completed\Horrible Bosses 2011 Extended Ai Upscaled BluRay.60FPS\Horrible Bosses 2011 Extended Ai Upscaled BluRay.60FPS.mkv"  # Store the complete reference source path.
     ),
-    "index": 0,  # Select the first audio track from the reference MKV.
+    "index": 0,  # Select the video audio track; ignored for direct audio.
 }
 
-TO_SYNCRONIZE_FILE: dict[str, object] = {  # Configure the target MKV source and audio index.
+TO_SYNCRONIZE_FILE: dict[str, object] = {  # Configure the target video or audio source and optional index.
     "path": Path(  # Preserve the configured target media path.
-        r"D:\Sem Backup\Download\Torrent\Completed\Quero Matar Meu Chefe (2011) BluRay 720p Dual Audio - ramonTPB\Quero Matar Meu Chefe (2011) BluRay 720p Dual Audio ramonTPB.mkv"  # Store the complete target MKV path.
+        r"D:\Sem Backup\Download\Torrent\Completed\Quero Matar Meu Chefe (2011) BluRay 720p Dual Audio - ramonTPB\Quero Matar Meu Chefe (2011) BluRay 720p Dual Audio ramonTPB.mkv"  # Store the complete target source path.
     ),
-    "index": 1,  # Select the second audio track from the target MKV.
+    "index": 1,  # Select the video audio track; ignored for direct audio.
 }
 
 SAMPLE_RATE = 8_000  # Configure the analysis sample rate in hertz.
 ANALYSIS_DURATION_SECONDS = 300  # Limit waveform analysis to the first five minutes.
 MINIMUM_OFFSET_SECONDS = 0.001  # Ignore offsets smaller than one millisecond.
 SUPPORTED_MEDIA_SUFFIXES = {".mkv", ".mp4"}  # Accept Matroska and MP4 containers for source media.
+SUPPORTED_AUDIO_SUFFIXES = {".mp3", ".wav", ".flac", ".m4a", ".aac", ".ogg", ".opus"}  # Accept direct audio files.
 
 REFERENCE_AUDIO_FILENAME = "original.mp3"  # Configure the extracted reference-audio filename.
 TO_SYNCRONIZE_AUDIO_FILENAME = "to_syncronize.mp3"  # Configure the extracted target-audio filename.
@@ -585,11 +584,11 @@ def validate_dependencies() -> None:  # Define the validate_dependencies operati
 
 def resolve_file_configuration(configuration: Mapping[str, object], configuration_name: str) -> tuple[Path, int]:  # Define the resolve_file_configuration operation.
     """
-    Resolve one configured media path and zero-based audio-track index.
+    Resolve one configured video or audio path and its effective audio-track index.
 
     :param configuration: Mapping containing path and optional index values.
     :param configuration_name: Display name used in validation errors.
-    :return: Resolved media path and validated audio-track index.
+    :return: Resolved source path and effective audio-track index.
     """
 
     path_value = configuration.get("path")  # Read the configured media path.
@@ -600,14 +599,6 @@ def resolve_file_configuration(configuration: Mapping[str, object], configuratio
             f'{configuration_name}["path"] must be a string or pathlib.Path.'  # Describe the required path type.
         )
 
-    if isinstance(index_value, bool) or not isinstance(index_value, int):  # Reject booleans and noninteger indexes.
-        raise TypeError(f'{configuration_name}["index"] must be an integer.')  # Describe the required index type.
-
-    if index_value < 0:  # Reject negative zero-based indexes.
-        raise ValueError(  # Report the invalid negative index.
-            f'{configuration_name}["index"] cannot be negative: {index_value}'  # Include the rejected value.
-        )
-
     configured_path = Path(path_value).expanduser().resolve()  # Expand and normalize the configured path.
 
     if not configured_path.exists():  # Validate that the normalized path exists.
@@ -616,17 +607,17 @@ def resolve_file_configuration(configuration: Mapping[str, object], configuratio
             f"{configured_path}"  # Include the normalized missing path.
         )
 
-    supported_extensions = ", ".join(sorted(SUPPORTED_MEDIA_SUFFIXES))  # Format supported media extensions for user-facing errors.
+    supported_extensions = ", ".join(sorted(SUPPORTED_MEDIA_SUFFIXES | SUPPORTED_AUDIO_SUFFIXES))  # Format direct-file extensions.
 
     if configured_path.is_file():  # Handle a directly configured media file.
-        if configured_path.suffix.casefold() not in SUPPORTED_MEDIA_SUFFIXES:  # Validate supported container extensions case-insensitively.
+        if configured_path.suffix.casefold() not in SUPPORTED_MEDIA_SUFFIXES | SUPPORTED_AUDIO_SUFFIXES:  # Validate direct-file extensions.
             raise ValueError(  # Reject direct files that are not supported media containers.
                 f"File configured in {configuration_name} is not a supported media file "  # Identify the invalid configuration.
                 f"({supported_extensions}): "  # Describe the supported media extensions.
                 f"{configured_path}"  # Include the rejected file path.
             )
 
-        mkv_path = configured_path  # Preserve the validated direct media path.
+        mkv_path = configured_path  # Preserve the validated direct source path.
     elif configured_path.is_dir():  # Handle a directory expected to contain one direct supported media file.
         mkv_files = sorted(  # Collect direct supported-media children in deterministic order.
             (  # Build a filtered generator of direct supported-media files.
@@ -665,7 +656,14 @@ def resolve_file_configuration(configuration: Mapping[str, object], configuratio
             f"nor a directory: {configured_path}"  # Include the rejected path.
         )
 
-    return mkv_path, index_value  # Return the validated MKV path and audio index.
+    if mkv_path.suffix.casefold() in SUPPORTED_MEDIA_SUFFIXES:  # Apply track indexes only to video sources.
+        if isinstance(index_value, bool) or not isinstance(index_value, int):
+            raise TypeError(f'{configuration_name}["index"] must be an integer.')
+        if index_value < 0:
+            raise ValueError(f'{configuration_name}["index"] cannot be negative: {index_value}')
+        return mkv_path, index_value  # Preserve the validated video audio index.
+
+    return mkv_path, 0  # A standalone audio file has one effective selection regardless of its configured index.
 
 
 def run_ffmpeg(command: list[str]) -> None:  # Define the run_ffmpeg operation.
@@ -716,9 +714,9 @@ def run_ffprobe(command: list[str], context: str) -> subprocess.CompletedProcess
 
 def get_audio_track_count(mkv_path: Path) -> int:  # Define the get_audio_track_count operation.
     """
-    Count audio streams in one MKV file through FFprobe.
+    Count audio streams in one media file through FFprobe.
 
-    :param mkv_path: MKV file whose audio streams will be counted.
+    :param mkv_path: Media file whose audio streams will be counted.
     :return: Number of audio streams found.
     """
 
@@ -741,7 +739,7 @@ def get_audio_track_count(mkv_path: Path) -> int:  # Define the get_audio_track_
 
 def validate_audio_track_index(mkv_path: Path, audio_index: int) -> None:  # Define the validate_audio_track_index operation.
     """
-    Validate a zero-based audio-track index against one MKV file.
+    Validate a zero-based audio-track index against one video file.
 
     :param mkv_path: MKV file containing the requested audio track.
     :param audio_index: Zero-based index among audio streams.
@@ -751,13 +749,24 @@ def validate_audio_track_index(mkv_path: Path, audio_index: int) -> None:  # Def
     audio_track_count = get_audio_track_count(mkv_path)  # Count available audio streams.
 
     if audio_track_count == 0:  # Detect an MKV file without audio streams.
-        raise ValueError(f"No audio tracks were found in the MKV file: {mkv_path}")  # Reject the unusable media file.
+        raise ValueError(f"No audio tracks were found in the video file: {mkv_path}")  # Reject the unusable media file.
 
     if audio_index >= audio_track_count:  # Detect an index beyond the final audio stream.
         raise IndexError(  # Report the complete valid index range.
             f"Audio-track index {audio_index} does not exist in {mkv_path}. "  # Identify the rejected index and file.
             f"The file has {audio_track_count} audio track(s), so the valid "  # Include the audio-stream count.
             f"indexes are 0 through {audio_track_count - 1}."  # Include the valid zero-based range.
+        )
+
+
+def validate_direct_audio_file(audio_path: Path) -> None:
+    """Require exactly one audio stream in a standalone source."""
+
+    audio_track_count = get_audio_track_count(audio_path)
+    if audio_track_count != 1:
+        raise ValueError(
+            f"Direct audio file must contain exactly one audio stream; found {audio_track_count} in {audio_path}. "
+            "Select or convert the intended stream to a single-stream audio file."
         )
 
 
@@ -907,7 +916,24 @@ def get_path_identity(path: Path) -> str:  # Define the get_path_identity operat
     :return: Normalized absolute path identity.
     """
 
-    return os.path.normcase(str(path.resolve()))  # Normalize absolute path case according to the active platform.
+    return os.path.normcase(str(path.resolve())).casefold()  # Treat Windows-style case variants as the same destination.
+
+
+def paths_refer_to_same_file(first: Path, second: Path) -> bool:
+    """Compare resolved paths and existing filesystem aliases."""
+
+    if get_path_identity(first) == get_path_identity(second):
+        return True
+    return first.exists() and second.exists() and os.path.samefile(first, second)
+
+
+def validate_output_paths(source_paths: list[Path], output_paths: list[Path]) -> None:
+    """Reject any generated output that would replace an original source."""
+
+    for output_path in output_paths:
+        for source_path in source_paths:
+            if paths_refer_to_same_file(output_path, source_path):
+                raise ValueError(f"Planned output {output_path} would overwrite input source {source_path}.")
 
 
 def reserve_subtitle_output_path(output_path: Path, mkv_path: Path, occupied_paths: set[str]) -> Path:  # Define the reserve_subtitle_output_path operation.
@@ -1157,24 +1183,25 @@ def extract_audio_track(mkv_path: Path, audio_index: int, output_path: Path) -> 
 
 def load_audio_for_analysis(audio_path: Path) -> AudioArray:  # Define the load_audio_for_analysis operation.
     """
-    Load, center, and peak-normalize one MP3 waveform for offset analysis.
+    Decode, center, and peak-normalize one bounded audio segment for offset analysis.
 
-    :param audio_path: MP3 path to decode and normalize.
+    :param audio_path: Audio path to decode and normalize.
     :return: Mono float32 waveform sampled at SAMPLE_RATE.
     """
 
-    audio, loaded_sample_rate = librosa.load(  # Decode and resample the requested analysis segment.
-        audio_path,  # Pass the extracted MP3 path.
-        sr=SAMPLE_RATE,  # Resample audio to the configured analysis rate.
-        mono=True,  # Downmix all channels to one waveform.
-        duration=ANALYSIS_DURATION_SECONDS,  # Limit analysis to the configured duration.
-    )
-    audio = np.asarray(audio, dtype=np.float32)  # Normalize the decoded waveform dtype.
-
-    if loaded_sample_rate != SAMPLE_RATE:  # Validate the sample rate returned by librosa.
-        raise RuntimeError(  # Reject an unexpected decoder sample rate.
-            f"librosa returned {loaded_sample_rate} Hz instead of {SAMPLE_RATE} Hz for {audio_path}."  # Include both rates and the source path.
-        )
+    command = [
+        "ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-xerror", "-i", str(audio_path),
+        "-map", "0:a:0", "-vn", "-sn", "-dn", "-t", str(ANALYSIS_DURATION_SECONDS),
+        "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "pipe:1",
+    ]
+    try:
+        result = subprocess.run(command, check=True, capture_output=True)
+    except subprocess.CalledProcessError as error:
+        details = error.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Cannot decode audio from {audio_path}: {details or 'FFmpeg failed.'}") from error
+    except OSError as error:
+        raise RuntimeError(f"FFmpeg could not decode {audio_path}: {error}") from error
+    audio = np.frombuffer(result.stdout, dtype="<f4").copy()  # Keep decoded mono PCM in memory only.
 
     if audio.size == 0:  # Detect an empty decoded waveform.
         raise ValueError(f"No audio data could be read from: {audio_path}")  # Reject unusable audio input.
@@ -1192,8 +1219,8 @@ def calculate_offset_seconds(reference_path: Path, target_path: Path) -> float: 
     """
     Calculate the target-audio offset relative to the reference waveform.
 
-    :param reference_path: Extracted reference MP3 path.
-    :param target_path: Extracted target MP3 path.
+    :param reference_path: Effective reference audio path.
+    :param target_path: Effective target audio path.
     :return: Signed offset in seconds; positive values require target trimming.
     """
 
@@ -1220,9 +1247,9 @@ def calculate_offset_seconds(reference_path: Path, target_path: Path) -> float: 
 
 def synchronize_audio(target_path: Path, offset_seconds: float, output_path: Path) -> None:  # Define the synchronize_audio operation.
     """
-    Trim or delay the target MP3 according to the detected offset.
+    Trim or delay the target audio according to the detected offset.
 
-    :param target_path: Extracted target MP3 path.
+    :param target_path: Effective target audio path.
     :param offset_seconds: Signed target correction offset in seconds.
     :param output_path: Final synchronized MP3 path.
     :return: None.
@@ -1256,9 +1283,9 @@ def synchronize_audio(target_path: Path, offset_seconds: float, output_path: Pat
         "-nostdin",  # Prevent FFmpeg from reading interactive input.
         "-y",  # Allow replacement of the unique temporary path.
         "-i",  # Introduce the input audio path.
-        str(target_path),  # Pass the extracted target MP3 path.
+        str(target_path),  # Pass the effective target audio path.
         "-map",  # Select one source stream.
-        "0:a:0",  # Select the only audio stream in the extracted target MP3.
+        "0:a:0",  # Select the validated single stream or extracted target track.
         "-vn",  # Disable video output.
         "-sn",  # Disable subtitle output.
         "-dn",  # Disable data-stream output.
@@ -1291,11 +1318,11 @@ def synchronize_audio(target_path: Path, offset_seconds: float, output_path: Pat
 
 def copy_synchronized_audio(output_path: Path, reference_mkv_path: Path) -> Path:  # Define the copy_synchronized_audio operation.
     """
-    Copy the synchronized MP3 beside the reference MKV when directories differ.
+    Copy the synchronized MP3 beside the reference source when directories differ.
 
-    :param output_path: Synchronized MP3 beside the target MKV.
-    :param reference_mkv_path: Reference MKV used to resolve the second destination.
-    :return: Validated synchronized MP3 path beside the reference MKV.
+    :param output_path: Synchronized MP3 beside the target source.
+    :param reference_mkv_path: Reference source used to resolve the second destination.
+    :return: Validated synchronized MP3 path beside the reference source.
     """
 
     reference_output_path = reference_mkv_path.parent / SYNCRONIZED_AUDIO_FILENAME  # Resolve the reference-directory destination.
@@ -1318,6 +1345,15 @@ def copy_synchronized_audio(output_path: Path, reference_mkv_path: Path) -> Path
     return reference_output_path  # Return the committed reference-directory copy path.
 
 
+def analyze_and_synchronize(reference_audio_path: Path, target_audio_path: Path, output_path: Path) -> float:
+    """Analyze effective audio inputs and write the synchronized target."""
+
+    offset_seconds = calculate_offset_seconds(reference_audio_path, target_audio_path)
+    print(f"Detected offset: {offset_seconds:+.6f} seconds")
+    synchronize_audio(target_audio_path, offset_seconds, output_path)
+    return offset_seconds
+
+
 def execute_media_workflow(  # Define the execute_media_workflow operation.
     reference_mkv_path: Path,
     reference_audio_index: int,
@@ -1327,25 +1363,34 @@ def execute_media_workflow(  # Define the execute_media_workflow operation.
     target_audio_path: Path,
     output_path: Path,
     subtitle_specifications: list[SubtitleSpecification],
+    extract_reference_audio: bool,
+    extract_target_audio: bool,
 ) -> tuple[float, list[SubtitleResult]]:
     """
     Execute parallel extraction, offset analysis, and target synchronization.
 
-    :param reference_mkv_path: Resolved reference MKV path.
+    :param reference_mkv_path: Resolved reference source path.
     :param reference_audio_index: Zero-based reference audio index.
-    :param target_mkv_path: Resolved target MKV path.
+    :param target_mkv_path: Resolved target source path.
     :param target_audio_index: Zero-based target audio index.
-    :param reference_audio_path: Final extracted reference MP3 path.
-    :param target_audio_path: Final extracted target MP3 path.
-    :param output_path: Final synchronized MP3 path beside the target MKV.
+    :param reference_audio_path: Effective reference audio path.
+    :param target_audio_path: Effective target audio path.
+    :param output_path: Final synchronized MP3 path beside the target source.
     :param subtitle_specifications: Planned subtitle extraction task arguments.
+    :param extract_reference_audio: Whether the reference is a video requiring extraction.
+    :param extract_target_audio: Whether the target is a video requiring extraction.
     :return: Detected offset and completed subtitle extraction results.
     """
 
-    total_extraction_tasks = 2 + len(subtitle_specifications)  # Count audio and subtitle extraction tasks.
+    audio_extraction_tasks = int(extract_reference_audio) + int(extract_target_audio)
+    total_extraction_tasks = audio_extraction_tasks + len(subtitle_specifications)
+    if total_extraction_tasks == 0:
+        print("No extraction is needed for the direct audio sources.")
+        return analyze_and_synchronize(reference_audio_path, target_audio_path, output_path), []
+
     print(  # Report the complete parallel extraction plan.
         f"Starting {total_extraction_tasks} extraction task(s) in parallel: "  # Include the total task count.
-        f"2 audio track(s) and {len(subtitle_specifications)} subtitle track(s)."  # Include audio and subtitle task counts.
+        f"{audio_extraction_tasks} audio track(s) and {len(subtitle_specifications)} subtitle track(s)."
     )
     subtitle_futures: list[Future[SubtitleResult]] = []  # Initialize submitted subtitle task futures.
 
@@ -1353,18 +1398,11 @@ def execute_media_workflow(  # Define the execute_media_workflow operation.
         max_workers=total_extraction_tasks,  # Allow every planned extraction task to begin without queueing.
         thread_name_prefix="media-extraction",  # Assign recognizable worker thread names.
     ) as executor:
-        reference_audio_future: Future[None] = executor.submit(  # Submit reference audio extraction.
-            extract_audio_track,  # Execute the audio extraction function.
-            reference_mkv_path,  # Pass the reference MKV path.
-            reference_audio_index,  # Pass the reference audio index.
-            reference_audio_path,  # Pass the reference MP3 destination.
-        )
-        target_audio_future: Future[None] = executor.submit(  # Submit target audio extraction.
-            extract_audio_track,  # Execute the audio extraction function.
-            target_mkv_path,  # Pass the target MKV path.
-            target_audio_index,  # Pass the target audio index.
-            target_audio_path,  # Pass the target MP3 destination.
-        )
+        audio_futures: list[Future[None]] = []
+        if extract_reference_audio:
+            audio_futures.append(executor.submit(extract_audio_track, reference_mkv_path, reference_audio_index, reference_audio_path))
+        if extract_target_audio:
+            audio_futures.append(executor.submit(extract_audio_track, target_mkv_path, target_audio_index, target_audio_path))
 
         for subtitle_specification in subtitle_specifications:  # Submit every subtitle extraction task.
             subtitle_future = executor.submit(  # Submit one codec-aware subtitle extraction.
@@ -1373,18 +1411,9 @@ def execute_media_workflow(  # Define the execute_media_workflow operation.
             )
             subtitle_futures.append(subtitle_future)  # Preserve the submitted subtitle future.
 
-        reference_audio_future.result()  # Wait for the required reference MP3 extraction.
-        target_audio_future.result()  # Wait for the required target MP3 extraction.
-        offset_seconds = calculate_offset_seconds(  # Calculate the signed target correction offset.
-            reference_path=reference_audio_path,  # Pass the extracted reference MP3.
-            target_path=target_audio_path,  # Pass the extracted target MP3.
-        )
-        print(f"Detected offset: {offset_seconds:+.6f} seconds")  # Report the signed detected offset.
-        synchronize_audio(  # Generate the corrected target MP3 while subtitle tasks continue.
-            target_path=target_audio_path,  # Pass the extracted target MP3.
-            offset_seconds=offset_seconds,  # Pass the detected correction offset.
-            output_path=output_path,  # Pass the synchronized MP3 destination.
-        )
+        for audio_future in audio_futures:
+            audio_future.result()
+        offset_seconds = analyze_and_synchronize(reference_audio_path, target_audio_path, output_path)
         subtitle_results = [  # Collect every subtitle result before closing the executor.
             subtitle_future.result()  # Wait for and preserve one subtitle extraction result.
             for subtitle_future in subtitle_futures  # Iterate through submitted subtitle futures in source order.
@@ -1403,10 +1432,10 @@ def display_completion_summary(  # Define the display_completion_summary operati
     """
     Display generated media paths and subtitle extraction totals.
 
-    :param reference_audio_path: Extracted reference MP3 path.
-    :param target_audio_path: Extracted target MP3 path.
-    :param output_path: Synchronized MP3 path beside the target MKV.
-    :param reference_output_path: Synchronized MP3 path beside the reference MKV.
+    :param reference_audio_path: Effective reference audio path.
+    :param target_audio_path: Effective target audio path.
+    :param output_path: Synchronized MP3 path beside the target source.
+    :param reference_output_path: Synchronized MP3 path beside the reference source.
     :param subtitle_results: Completed subtitle extraction outcomes.
     :return: None.
     """
@@ -1457,23 +1486,38 @@ def main() -> None:  # Define the main operation.
         "TO_SYNCRONIZE_FILE",  # Pass the target configuration display name.
     )
 
-    if reference_mkv_path == target_mkv_path and reference_audio_index == target_audio_index:  # Detect identical source and audio selection.
+    reference_is_video = reference_mkv_path.suffix.casefold() in SUPPORTED_MEDIA_SUFFIXES
+    target_is_video = target_mkv_path.suffix.casefold() in SUPPORTED_MEDIA_SUFFIXES
+    if paths_refer_to_same_file(reference_mkv_path, target_mkv_path) and reference_audio_index == target_audio_index:
         raise ValueError(  # Reject a workflow without distinct audio inputs.
-            "REFERENCE_FILE and TO_SYNCRONIZE_FILE point to the same MKV "  # Identify the duplicate media configuration.
-            "and the same audio-track index."  # Identify the duplicate audio selection.
+            "REFERENCE_FILE and TO_SYNCRONIZE_FILE select the same audio source and track."
         )
 
-    validate_audio_track_index(reference_mkv_path, reference_audio_index)  # Validate the reference audio selection.
-    validate_audio_track_index(target_mkv_path, target_audio_index)  # Validate the target audio selection.
-    reference_audio_path = reference_mkv_path.parent / REFERENCE_AUDIO_FILENAME  # Resolve the reference MP3 destination.
-    target_audio_path = target_mkv_path.parent / TO_SYNCRONIZE_AUDIO_FILENAME  # Resolve the target MP3 destination.
+    if reference_is_video:
+        validate_audio_track_index(reference_mkv_path, reference_audio_index)
+    else:
+        validate_direct_audio_file(reference_mkv_path)
+    if target_is_video:
+        validate_audio_track_index(target_mkv_path, target_audio_index)
+    else:
+        validate_direct_audio_file(target_mkv_path)
+    reference_audio_path = reference_mkv_path.parent / REFERENCE_AUDIO_FILENAME if reference_is_video else reference_mkv_path
+    target_audio_path = target_mkv_path.parent / TO_SYNCRONIZE_AUDIO_FILENAME if target_is_video else target_mkv_path
     output_path = target_mkv_path.parent / SYNCRONIZED_AUDIO_FILENAME  # Resolve the target synchronized MP3 destination.
-    subtitle_sources = [reference_mkv_path]  # Initialize subtitle sources with the reference MKV.
+    reference_output_path = reference_mkv_path.parent / SYNCRONIZED_AUDIO_FILENAME
+    subtitle_sources = [reference_mkv_path] if reference_is_video else []
 
-    if target_mkv_path != reference_mkv_path:  # Avoid extracting one MKV subtitle set twice.
+    if target_is_video and not any(paths_refer_to_same_file(target_mkv_path, source) for source in subtitle_sources):
         subtitle_sources.append(target_mkv_path)  # Add the distinct target MKV as a subtitle source.
 
     subtitle_specifications = build_subtitle_specifications(subtitle_sources)  # Plan codec-aware collision-free subtitle tasks.
+    planned_outputs = [output_path, reference_output_path]
+    if reference_is_video:
+        planned_outputs.append(reference_audio_path)
+    if target_is_video:
+        planned_outputs.append(target_audio_path)
+    planned_outputs.extend(specification[4] for specification in subtitle_specifications)
+    validate_output_paths([reference_mkv_path, target_mkv_path], planned_outputs)
     detected_offset, subtitle_results = execute_media_workflow(  # Execute extraction, analysis, and synchronization.
         reference_mkv_path=reference_mkv_path,  # Pass the resolved reference MKV path.
         reference_audio_index=reference_audio_index,  # Pass the validated reference audio index.
@@ -1483,6 +1527,8 @@ def main() -> None:  # Define the main operation.
         target_audio_path=target_audio_path,  # Pass the target MP3 destination.
         output_path=output_path,  # Pass the target synchronized MP3 destination.
         subtitle_specifications=subtitle_specifications,  # Pass every planned subtitle extraction task.
+        extract_reference_audio=reference_is_video,
+        extract_target_audio=target_is_video,
     )
     reference_output_path = copy_synchronized_audio(  # Create or validate the reference-directory synchronized copy.
         output_path=output_path,  # Pass the target-directory synchronized MP3.
